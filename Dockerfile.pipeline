@@ -1,0 +1,10 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Only needs requests for HTTP calls to the three services
+RUN pip install --no-cache-dir requests
+
+COPY pipeline.py .
+
+CMD ["python", "pipeline.py"]

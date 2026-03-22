@@ -1,0 +1,104 @@
+version: "3.9"
+
+# HoneyIQ — adaptive honeypot system
+#
+# Services:
+#   attacker  (port 8001) — simulates attacker sessions; parses OpenCanary logs
+#   defender  (port 8002) — threat classifier + DQN RL agent
+#   adjuster  (port 8003) — writes OpenCanary config and reloads daemon
+#   pipeline              — tails OpenCanary logs and routes decisions end-to-end
+#
+# Quick start:
+#   docker compose up --build
+#
+# Train models first (one-time, from host):
+#   docker compose run --rm attacker python train.py --samples 50000
+#   docker compose run --rm defender python train.py --data /app-attacker/data/sessions.csv
+
+services:
+
+  # ------------------------------------------------------------------ attacker
+  attacker:
+    build:
+      context: ./honeyiq-attacker
+    image: honeyiq-attacker
+    ports:
+      - "8001:8001"
+    volumes:
+      - attacker-data:/app/data
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8001
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/categories"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ------------------------------------------------------------------ defender
+  defender:
+    build:
+      context: ./honeyiq-defender
+    image: honeyiq-defender
+    ports:
+      - "8002:8002"
+    volumes:
+      - attacker-data:/app-attacker/data:ro   # read training data
+      - defender-models:/app/models           # persist trained models
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8002
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      attacker:
+        condition: service_healthy
+
+  # ------------------------------------------------------------------ adjuster
+  adjuster:
+    build:
+      context: ./honeypot-behavior-adjuster
+    image: honeyiq-adjuster
+    ports:
+      - "8003:8003"
+    volumes:
+      - opencanary-conf:/etc          # OpenCanary config lives in /etc
+    environment:
+      OPENCANARY_CONF: /etc/opencanary.conf
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8003
+    # Allow privileged so iptables rules can be applied by reload script
+    # Remove `privileged: true` if running in a restricted environment.
+    privileged: true
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ------------------------------------------------------------------ pipeline
+  pipeline:
+    build:
+      context: .
+      dockerfile: Dockerfile.pipeline
+    image: honeyiq-pipeline
+    volumes:
+      - opencanary-logs:/var/log      # OpenCanary writes logs here
+    environment:
+      ATTACKER_URL: http://attacker:8001
+      DEFENDER_URL: http://defender:8002
+      ADJUSTER_URL: http://adjuster:8003
+      OPENCANARY_LOG: /var/log/opencanary.log
+    command: python pipeline.py
+    depends_on:
+      attacker:
+        condition: service_healthy
+      defender:
+        condition: service_healthy
+      adjuster:
+        condition: service_healthy
+    restart: on-failure
+
+volumes:
+  attacker-data:       # generated training data (sessions.csv)
+  defender-models:     # trained model files (.pt, .pkl)
+  opencanary-conf:     # OpenCanary configuration
+  opencanary-logs:     # OpenCanary runtime logs
