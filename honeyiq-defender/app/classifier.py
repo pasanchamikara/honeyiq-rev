@@ -71,22 +71,66 @@ class ThreatClassifier:
     # ------------------------------------------------------------------
     # Training
     # ------------------------------------------------------------------
-    def fit(self, X: np.ndarray, y: np.ndarray,
-            epochs: int = 30, batch_size: int = 256, lr: float = 1e-3):
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        epochs: int = 30,
+        batch_size: int = 256,
+        lr: float = 1e-3,
+        class_weight=None,
+        val_data=None,
+        patience: int = 10,
+    ) -> dict:
+        """
+        Train the classifier.
+
+        Args:
+            class_weight: None | 'balanced' | 1-D array length NUM_CLASSES.
+                'balanced' weights each class inversely to its frequency,
+                which matters here because Normal dominates the UNSW-NB15
+                distribution (~35 %) while Shellcode / Worms are rare.
+            val_data:     Optional (X_val, y_val) used for early stopping and
+                          scheduling the LR on validation loss instead of
+                          training loss.
+            patience:     Epochs of no val-loss improvement before stopping.
+
+        Returns:
+            dict with 'train_loss' and 'val_loss' lists (one entry per epoch).
+        """
         from sklearn.preprocessing import StandardScaler
 
         self.scaler = StandardScaler()
         X_scaled = self.scaler.fit_transform(X).astype(np.float32)
 
+        weight_tensor = None
+        if class_weight is not None:
+            if class_weight == "balanced":
+                from sklearn.utils.class_weight import compute_class_weight
+                cw = compute_class_weight("balanced", classes=np.unique(y), y=y)
+                weight_tensor = torch.tensor(cw, dtype=torch.float32).to(self.device)
+            else:
+                weight_tensor = torch.tensor(
+                    np.array(class_weight, dtype=np.float32)
+                ).to(self.device)
+
         self.model = ThreatNet().to(self.device)
         optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, weight_decay=1e-4)
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=3)
-        criterion = nn.CrossEntropyLoss()
+        # label_smoothing=0.05 prevents overconfident predictions on the
+        # many-class imbalanced setting without hurting accuracy much.
+        criterion = nn.CrossEntropyLoss(weight=weight_tensor, label_smoothing=0.05)
 
         dataset = torch.utils.data.TensorDataset(
             torch.tensor(X_scaled), torch.tensor(y, dtype=torch.long)
         )
         loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=True)
+
+        best_val_loss = float("inf")
+        patience_counter = 0
+        best_state = None
+        train_losses: list = []
+        val_losses:   list = []
 
         self.model.train()
         for epoch in range(1, epochs + 1):
@@ -99,9 +143,40 @@ class ThreatClassifier:
                 optimizer.step()
                 total_loss += loss.item() * len(xb)
             avg_loss = total_loss / len(dataset)
-            scheduler.step(avg_loss)
+            train_losses.append(avg_loss)
+
+            if val_data is not None:
+                X_val_np, y_val_np = val_data
+                X_val_s = torch.tensor(
+                    self.scaler.transform(X_val_np).astype(np.float32)
+                ).to(self.device)
+                y_val_t = torch.tensor(y_val_np, dtype=torch.long).to(self.device)
+                self.model.eval()
+                with torch.no_grad():
+                    val_loss = criterion(self.model(X_val_s), y_val_t).item()
+                self.model.train()
+                val_losses.append(val_loss)
+                scheduler.step(val_loss)
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    patience_counter = 0
+                    best_state = {k: v.clone() for k, v in self.model.state_dict().items()}
+                else:
+                    patience_counter += 1
+                    if patience_counter >= patience:
+                        print(f"  Early stopping at epoch {epoch}  (best val_loss={best_val_loss:.4f})")
+                        break
+            else:
+                scheduler.step(avg_loss)
+
             if epoch % 5 == 0 or epoch == 1:
-                print(f"  Epoch {epoch:3d}/{epochs}  loss={avg_loss:.4f}")
+                val_str = f"  val_loss={val_losses[-1]:.4f}" if val_losses else ""
+                print(f"  Epoch {epoch:3d}/{epochs}  loss={avg_loss:.4f}{val_str}")
+
+        if best_state is not None:
+            self.model.load_state_dict(best_state)
+        self.model.eval()
+        return {"train_loss": train_losses, "val_loss": val_losses}
 
     # ------------------------------------------------------------------
     # Inference
